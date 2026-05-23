@@ -868,7 +868,7 @@ const extractRouteTypesUnion = (source, propertyName) => {
 
 const firstFailure = (exit) => {
   const failure = exit.cause?.failures?.[0];
-  return failure?.error ?? exit.cause ?? exit;
+  return failure?.error ?? failure ?? exit.cause ?? exit;
 };
 
 const formatError = (error) => {
