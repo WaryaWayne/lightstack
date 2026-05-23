@@ -12,7 +12,7 @@
   },
   "files": [
     "bin",
-    "scripts",
+    "scripts/lighthouse.mjs",
     "src",
     "README.md"
   ],
