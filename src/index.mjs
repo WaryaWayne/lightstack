@@ -406,7 +406,7 @@ Project options:
   --route-tree <file>      TanStack generated tree. Defaults to src/routeTree.gen.ts.
   --output-dir <dir>       Report root. Defaults to agent-artifacts/lighthouse.
   --only <list>            Comma-separated route names or paths to audit.
-  --route-param k=v        Materialize dynamic routes such as /posts/$postId.
+  --route-param k=v        Materialize dynamic routes. Repeat for multiple values.
   --search-param r?k=v     Add a query-string variant for a route.
   --include-api            Include /api routes from the generated tree.
   --include-assets         Include asset-like routes such as .tsv or .xml.
@@ -522,25 +522,27 @@ export const discoverRoutes = (routePaths, options) => {
       continue;
     }
 
-    const route = {
-      name: routeName(materialized.path),
-      rawPath: routePath,
-      path: materialized.path,
-    };
+    for (const materializedPath of materialized.paths) {
+      const route = {
+        name: routeName(materializedPath),
+        rawPath: routePath,
+        path: materializedPath,
+      };
 
-    addIncludedRoute(included, seenIncludedPaths, route);
+      addIncludedRoute(included, seenIncludedPaths, route);
 
-    for (const [index, variant] of searchParamVariants.entries()) {
-      if (!searchVariantMatchesRoute(variant, route)) {
-        continue;
+      for (const [index, variant] of searchParamVariants.entries()) {
+        if (!searchVariantMatchesRoute(variant, route)) {
+          continue;
+        }
+
+        matchedSearchVariantIndexes.add(index);
+        addIncludedRoute(included, seenIncludedPaths, {
+          name: routeVariantName(route.name, variant.query),
+          rawPath: route.rawPath,
+          path: appendSearchParams(route.path, variant.query),
+        });
       }
-
-      matchedSearchVariantIndexes.add(index);
-      addIncludedRoute(included, seenIncludedPaths, {
-        name: routeVariantName(route.name, variant.query),
-        rawPath: route.rawPath,
-        path: appendSearchParams(route.path, variant.query),
-      });
     }
   }
 
@@ -878,7 +880,11 @@ const addRouteParam = (params, rawValue) => {
     });
   }
 
-  params.set(rawValue.slice(0, separator), rawValue.slice(separator + 1));
+  const key = rawValue.slice(0, separator);
+  const values = params.get(key) ?? [];
+
+  values.push(rawValue.slice(separator + 1));
+  params.set(key, values);
 };
 
 const addSearchParamVariant = (variants, rawValue) => {
@@ -938,6 +944,15 @@ const extractRouteTypesUnion = (source, propertyName) => {
   return [...match[1].matchAll(/["']([^"']+)["']/g)].map((entry) => entry[1]);
 };
 
+const expandSegmentOptions = (segmentOptions) =>
+  segmentOptions.reduce(
+    (paths, options) =>
+      paths.flatMap((pathSegments) =>
+        options.map((option) => [...pathSegments, option]),
+      ),
+    [[]],
+  );
+
 const firstFailure = (exit) => {
   const failure = exit.cause?.failures?.[0];
   return failure?.error ?? failure ?? exit.cause ?? exit;
@@ -987,28 +1002,30 @@ const isAssetRoute = (routePath) => {
 
 const materializeRoutePath = (routePath, params) => {
   const missingParams = [];
-  const segments = routePath.split("/").map((segment) => {
+  const segmentOptions = routePath.split("/").map((segment) => {
     if (!segment.startsWith("$")) {
-      return segment;
+      return [segment];
     }
 
     const name = segment === "$" ? "splat" : segment.slice(1);
-    const value = params.get(name);
+    const values = routeParamValues(params, name);
 
-    if (value === undefined || value.length === 0) {
+    if (values.length === 0) {
       missingParams.push(name);
-      return segment;
+      return [segment];
     }
 
     if (segment === "$") {
-      return value
-        .split("/")
-        .filter(Boolean)
-        .map((part) => encodeURIComponent(part))
-        .join("/");
+      return values.map((value) =>
+        value
+          .split("/")
+          .filter(Boolean)
+          .map((part) => encodeURIComponent(part))
+          .join("/"),
+      );
     }
 
-    return encodeURIComponent(value);
+    return values.map((value) => encodeURIComponent(value));
   });
 
   if (missingParams.length > 0) {
@@ -1020,8 +1037,10 @@ const materializeRoutePath = (routePath, params) => {
   }
 
   return {
-    _tag: "Route",
-    path: normalizeRoutePath(segments.join("/")),
+    _tag: "Routes",
+    paths: expandSegmentOptions(segmentOptions).map((segments) =>
+      normalizeRoutePath(segments.join("/")),
+    ),
   };
 };
 
@@ -1133,6 +1152,16 @@ const routeName = (routePath) => {
     .toLowerCase();
 
   return name.length === 0 ? "home" : name;
+};
+
+const routeParamValues = (params, name) => {
+  const values = params.get(name);
+
+  if (values === undefined) {
+    return [];
+  }
+
+  return Array.isArray(values) ? values : [values];
 };
 
 const routeVariantName = (routeNamePrefix, query) =>
