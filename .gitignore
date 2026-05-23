@@ -1,0 +1,5 @@
+node_modules/
+dist/
+coverage/
+agent-artifacts/
+.DS_Store
