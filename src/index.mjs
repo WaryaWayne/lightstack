@@ -209,6 +209,9 @@ export const parseCliArgs = (argv, env = process.env, cwd = process.cwd()) => {
     outputRoot:
       env.LIGHT_STACK_OUTPUT_DIR ?? env.LIGHTHOUSE_OUTPUT_DIR ?? defaultOutputRoot,
     routeParams: parseRouteParamsEnv(env.LIGHT_STACK_ROUTE_PARAMS),
+    searchParamVariants: parseSearchParamVariantsEnv(
+      env.LIGHT_STACK_SEARCH_PARAMS,
+    ),
     routeTree: env.LIGHT_STACK_ROUTE_TREE,
     root: env.LIGHT_STACK_ROOT ?? cwd,
     version: false,
@@ -302,6 +305,27 @@ export const parseCliArgs = (argv, env = process.env, cwd = process.cwd()) => {
       continue;
     }
 
+    if (
+      arg === "--search-param" ||
+      arg === "--url-param" ||
+      arg === "--query-param"
+    ) {
+      addSearchParamVariant(
+        options.searchParamVariants,
+        requireArgValue(argv, (index += 1), arg),
+      );
+      continue;
+    }
+
+    if (
+      arg.startsWith("--search-param=") ||
+      arg.startsWith("--url-param=") ||
+      arg.startsWith("--query-param=")
+    ) {
+      addSearchParamVariant(options.searchParamVariants, arg.slice(arg.indexOf("=") + 1));
+      continue;
+    }
+
     if (arg === "--include-api") {
       options.includeApi = true;
       continue;
@@ -383,6 +407,7 @@ Project options:
   --output-dir <dir>       Report root. Defaults to agent-artifacts/lighthouse.
   --only <list>            Comma-separated route names or paths to audit.
   --route-param k=v        Materialize dynamic routes such as /posts/$postId.
+  --search-param r?k=v     Add a query-string variant for a route.
   --include-api            Include /api routes from the generated tree.
   --include-assets         Include asset-like routes such as .tsv or .xml.
   --dry-run                Print the route plan without launching Lighthouse.
@@ -449,13 +474,16 @@ export const extractTanStackRoutePaths = (source) => {
 export const discoverRoutes = (routePaths, options) => {
   const included = [];
   const skipped = [];
-  const seenPaths = new Set();
+  const seenRoutePaths = new Set();
+  const seenIncludedPaths = new Set();
+  const searchParamVariants = options.searchParamVariants ?? [];
+  const matchedSearchVariantIndexes = new Set();
 
   for (const routePath of routePaths.map(normalizeRoutePath)) {
-    if (seenPaths.has(routePath)) {
+    if (seenRoutePaths.has(routePath)) {
       continue;
     }
-    seenPaths.add(routePath);
+    seenRoutePaths.add(routePath);
 
     const name = routeName(routePath);
 
@@ -494,10 +522,38 @@ export const discoverRoutes = (routePaths, options) => {
       continue;
     }
 
-    included.push({
+    const route = {
       name: routeName(materialized.path),
       rawPath: routePath,
       path: materialized.path,
+    };
+
+    addIncludedRoute(included, seenIncludedPaths, route);
+
+    for (const [index, variant] of searchParamVariants.entries()) {
+      if (!searchVariantMatchesRoute(variant, route)) {
+        continue;
+      }
+
+      matchedSearchVariantIndexes.add(index);
+      addIncludedRoute(included, seenIncludedPaths, {
+        name: routeVariantName(route.name, variant.query),
+        rawPath: route.rawPath,
+        path: appendSearchParams(route.path, variant.query),
+      });
+    }
+  }
+
+  const unmatchedSearchVariants = searchParamVariants.filter(
+    (_variant, index) => !matchedSearchVariantIndexes.has(index),
+  );
+
+  if (unmatchedSearchVariants.length > 0) {
+    throw new CliUsageError({
+      message: `Search-param route did not match a route: ${unmatchedSearchVariants
+        .map((variant) => variant.route)
+        .join(", ")}`,
+      searchParamVariants: unmatchedSearchVariants,
     });
   }
 
@@ -804,6 +860,15 @@ const applyOnlyFilter = (plan, only) => {
   };
 };
 
+const addIncludedRoute = (routes, seenPaths, route) => {
+  if (seenPaths.has(route.path)) {
+    return;
+  }
+
+  seenPaths.add(route.path);
+  routes.push(route);
+};
+
 const addRouteParam = (params, rawValue) => {
   const separator = rawValue.indexOf("=");
 
@@ -815,6 +880,13 @@ const addRouteParam = (params, rawValue) => {
 
   params.set(rawValue.slice(0, separator), rawValue.slice(separator + 1));
 };
+
+const addSearchParamVariant = (variants, rawValue) => {
+  variants.push(parseSearchParamVariant(rawValue));
+};
+
+const appendSearchParams = (routePath, query) =>
+  query.length === 0 ? routePath : `${routePath}?${query}`;
 
 const commandErrorText = (error) => {
   if (error?._tag === "CommandExecutionError") {
@@ -953,6 +1025,42 @@ const materializeRoutePath = (routePath, params) => {
   };
 };
 
+const parseSearchParamVariant = (rawValue) => {
+  const questionIndex = rawValue.indexOf("?");
+  const colonIndex = rawValue.indexOf(":");
+  const route =
+    questionIndex > 0
+      ? rawValue.slice(0, questionIndex)
+      : colonIndex > 0
+        ? rawValue.slice(0, colonIndex)
+        : undefined;
+  const query =
+    questionIndex > 0
+      ? rawValue.slice(questionIndex + 1)
+      : colonIndex > 0
+        ? rawValue.slice(colonIndex + 1)
+        : undefined;
+
+  if (route === undefined || query === undefined || query.length === 0) {
+    throw new CliUsageError({
+      message: `Invalid --search-param value "${rawValue}". Use /route?key=value or /route:key=value.`,
+    });
+  }
+
+  const searchParams = new URLSearchParams(query);
+
+  if ([...searchParams.keys()].length === 0) {
+    throw new CliUsageError({
+      message: `Invalid --search-param query "${query}". Use key=value.`,
+    });
+  }
+
+  return {
+    route: normalizeRoutePath(route),
+    query: searchParams.toString(),
+  };
+};
+
 const normalizeBaseUrl = (value) => {
   try {
     return new URL(value).toString().replace(/\/$/, "");
@@ -977,6 +1085,16 @@ const parseRouteParamsEnv = (value) => {
   }
 
   return params;
+};
+
+const parseSearchParamVariantsEnv = (value) => {
+  const variants = [];
+
+  for (const variant of splitList(value)) {
+    addSearchParamVariant(variants, variant);
+  }
+
+  return variants;
 };
 
 const readPackageVersion = () => {
@@ -1017,10 +1135,22 @@ const routeName = (routePath) => {
   return name.length === 0 ? "home" : name;
 };
 
+const routeVariantName = (routeNamePrefix, query) =>
+  routeName(
+    `${routeNamePrefix}-${[...new URLSearchParams(query).entries()]
+      .map(([key, value]) => `${key}-${value}`)
+      .join("-")}`,
+  );
+
 const routeUrl = (baseUrl, routePath) => {
   const relativePath = routePath === "/" ? "" : routePath.replace(/^\//, "");
   return new URL(relativePath, `${baseUrl}/`).toString();
 };
+
+const searchVariantMatchesRoute = (variant, route) =>
+  variant.route === route.rawPath ||
+  variant.route === route.path ||
+  variant.route === normalizeRoutePath(route.name);
 
 const splitList = (value) =>
   value === undefined || value.trim().length === 0

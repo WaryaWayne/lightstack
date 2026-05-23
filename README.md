@@ -34,6 +34,17 @@ Dynamic TanStack routes are audited when you provide values:
 pnpm exec light-stack --base-url=http://127.0.0.1:3000 --route-param orderID=ord_123
 ```
 
+Search-param URL variants are explicit and route-scoped:
+
+```sh
+pnpm exec light-stack \
+  --base-url=http://127.0.0.1:3000 \
+  --route-param Size=tracksuits \
+  --search-param '/sizing/tracksuits?part=top' \
+  --search-param '/sizing/tracksuits?part=bottom' \
+  --search-param '/orders?order_id=ord_123'
+```
+
 Useful project options:
 
 - `--route-tree <file>`: use a generated tree outside `src/routeTree.gen.ts`.
@@ -41,4 +52,5 @@ Useful project options:
 - `--only <list>`: audit selected route names or paths.
 - `--include-api`: include `/api` routes.
 - `--include-assets`: include asset routes such as `.tsv`.
+- `--search-param <route?key=value>`: add a query-string route variant.
 - `--dry-run`: print the route plan without launching Lighthouse.

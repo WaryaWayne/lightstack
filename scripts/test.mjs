@@ -21,7 +21,14 @@ const parsed = parseCliArgs(
     "--base-url=http://127.0.0.1:3000/",
     "--only=/,/checkout",
     "--route-param",
+    "Size=tracksuits",
+    "--route-param",
     "orderID=ord_123",
+    "--search-param",
+    "/sizing/tracksuits?part=top",
+    "--search-param=/sizing/tracksuits?part=bottom",
+    "--search-param",
+    "/orders:order_id=ord_123",
     "--preset=desktop",
     "--throttling-method=provided",
   ],
@@ -31,7 +38,13 @@ const parsed = parseCliArgs(
 
 assert.equal(parsed.baseUrl, "http://127.0.0.1:3000");
 assert.deepEqual(parsed.only, ["/", "/checkout"]);
+assert.equal(parsed.routeParams.get("Size"), "tracksuits");
 assert.equal(parsed.routeParams.get("orderID"), "ord_123");
+assert.deepEqual(parsed.searchParamVariants, [
+  { route: "/sizing/tracksuits", query: "part=top" },
+  { route: "/sizing/tracksuits", query: "part=bottom" },
+  { route: "/orders", query: "order_id=ord_123" },
+]);
 assert.deepEqual(parsed.lighthouseArgs, [
   "--preset=desktop",
   "--throttling-method=provided",
@@ -52,6 +65,18 @@ const allRoutes = discoverRoutes(routePaths, {
 
 assert.equal(
   allRoutes.included.some((route) => route.path === "/payment/success/ord_123"),
+  true,
+);
+assert.equal(
+  allRoutes.included.some((route) => route.path === "/sizing/tracksuits?part=top"),
+  true,
+);
+assert.equal(
+  allRoutes.included.some((route) => route.path === "/sizing/tracksuits?part=bottom"),
+  true,
+);
+assert.equal(
+  allRoutes.included.some((route) => route.path === "/orders?order_id=ord_123"),
   true,
 );
 assert.equal(
