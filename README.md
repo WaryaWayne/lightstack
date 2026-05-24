@@ -9,8 +9,18 @@ npx light-stack --base-url=http://127.0.0.1:3000 --only=/,/checkout
 ```
 
 By default the CLI looks for `src/routeTree.gen.ts`, reads the generated TanStack
-route types, skips API routes, skips asset-like routes, and writes per-route
-JSON reports plus a manifest under `agent-artifacts/lighthouse`.
+route types, skips API routes, skips asset-like routes, and writes compact
+agent-first summaries under `agent-artifacts/lighthouse`.
+
+Primary outputs:
+
+- `agent-artifacts/lighthouse/latest-summary.md`
+- `agent-artifacts/lighthouse/latest-summary.json`
+- `agent-artifacts/lighthouse/<run-id>/summary.md`
+- `agent-artifacts/lighthouse/<run-id>/summary.json`
+
+Full Lighthouse JSON is not retained by default. Pass `--raw` to keep it under
+`agent-artifacts/lighthouse/<run-id>/raw/`.
 
 You can also wire the local repo script:
 
@@ -59,6 +69,7 @@ Useful project options:
 
 - `--route-tree <file>`: use a generated tree outside `src/routeTree.gen.ts`.
 - `--output-dir <dir>`: choose the Lighthouse report root.
+- `--raw`: retain full Lighthouse JSON under the run's `raw/` directory.
 - `--only <list>`: audit selected route names or paths.
 - `--route-param <name=value>`: add one dynamic path value; repeat for more.
 - `--include-api`: include `/api` routes.
