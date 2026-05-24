@@ -16,8 +16,19 @@ Primary outputs:
 
 - `agent-artifacts/lighthouse/latest-summary.md`
 - `agent-artifacts/lighthouse/latest-summary.json`
+- `agent-artifacts/lighthouse/latest-code-fixes.json`
 - `agent-artifacts/lighthouse/<run-id>/summary.md`
 - `agent-artifacts/lighthouse/<run-id>/summary.json`
+- `agent-artifacts/lighthouse/<run-id>/code-fixes.json`
+
+The summary stays compact with route scores, a ranked cost map, run-context
+metadata, and links to targeted report files. `code-fixes.json` contains only
+agent-actionable code, content, and runtime fixes. Local/dev environment findings
+such as HTTPS, HTTP/2, redirects, cache, and compression are hidden by default;
+pass `--show-environment` to also write:
+
+- `agent-artifacts/lighthouse/latest-environment.json`
+- `agent-artifacts/lighthouse/<run-id>/environment.json`
 
 Full Lighthouse JSON is not retained by default. Pass `--raw` to keep it under
 `agent-artifacts/lighthouse/<run-id>/raw/`.
@@ -75,4 +86,5 @@ Useful project options:
 - `--include-api`: include `/api` routes.
 - `--include-assets`: include asset routes such as `.tsv`.
 - `--search-param <route?key=value>`: add a query-string route variant.
+- `--show-environment`: write the hidden environment report.
 - `--dry-run`: print the route plan without launching Lighthouse.

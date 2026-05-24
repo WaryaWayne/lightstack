@@ -6,8 +6,13 @@ import { Context, Data, Effect, Exit, Layer } from "effect";
 
 const requireFromPackage = createRequire(import.meta.url);
 const defaultOutputRoot = "agent-artifacts/lighthouse";
+const environmentFlag = "--show-environment";
 const managedVerbosityArgs = new Set(["--quiet", "--verbose"]);
 const maxCommandBuffer = 1024 * 1024 * 20;
+const actionableLayers = new Set(["code", "content", "runtime"]);
+const confidenceRank = { missing: 0, low: 1, medium: 2, high: 3 };
+const evidenceStatusRank = { missing: 0, partial: 1, captured: 2 };
+const summaryReportDetails = new WeakMap();
 
 export class CliUsageError extends Data.TaggedError("CliUsageError") {}
 export class RouteTreeNotFoundError extends Data.TaggedError("RouteTreeNotFoundError") {}
@@ -225,6 +230,7 @@ export const parseCliArgs = (argv, env = process.env, cwd = process.cwd()) => {
     ),
     routeTree: env.LIGHT_STACK_ROUTE_TREE,
     root: env.LIGHT_STACK_ROOT ?? cwd,
+    showEnvironment: parseBooleanEnv(env.LIGHT_STACK_SHOW_ENVIRONMENT),
     version: false,
   };
   const lighthouseArgs = [];
@@ -303,6 +309,16 @@ export const parseCliArgs = (argv, env = process.env, cwd = process.cwd()) => {
 
     if (arg === "--no-raw") {
       options.raw = false;
+      continue;
+    }
+
+    if (arg === environmentFlag) {
+      options.showEnvironment = true;
+      continue;
+    }
+
+    if (arg === "--no-show-environment") {
+      options.showEnvironment = false;
       continue;
     }
 
@@ -427,6 +443,7 @@ Project options:
   --route-tree <file>      TanStack generated tree. Defaults to src/routeTree.gen.ts.
   --output-dir <dir>       Report root. Defaults to agent-artifacts/lighthouse.
   --raw                    Keep full Lighthouse JSON under raw/.
+  --show-environment       Write hidden local/dev environment findings.
   --only <list>            Comma-separated route names or paths to audit.
   --route-param k=v        Materialize dynamic routes. Repeat for multiple values.
   --search-param r?k=v     Add a query-string variant for a route.
@@ -687,12 +704,13 @@ export const runLightStack = Effect.fn("LightStack.run")(function* (options) {
     yield* fs.removeFile(tempDir);
   }
 
-  const summary = buildRunSummary({
+  const reports = buildRunReports({
     tool: "light-stack",
     lighthouseArgs: options.lighthouseArgs,
     runId,
     baseUrl: options.baseUrl,
     raw: options.raw,
+    showEnvironment: options.showEnvironment,
     routeTreeFile: path.relative(options.root, routeTreeFile),
     startedAt: runStartedAt.toISOString(),
     finishedAt: new Date().toISOString(),
@@ -705,25 +723,45 @@ export const runLightStack = Effect.fn("LightStack.run")(function* (options) {
 
   yield* fs.writeFile(
     path.join(outputDir, "summary.json"),
-    `${JSON.stringify(summary, null, 2)}\n`,
+    `${JSON.stringify(reports.summary, null, 2)}\n`,
   );
   yield* fs.writeFile(
     path.join(outputDir, "summary.md"),
-    summaryMarkdown(summary),
+    summaryMarkdown(reports.summary),
+  );
+  yield* fs.writeFile(
+    path.join(outputDir, "code-fixes.json"),
+    `${JSON.stringify(reports.codeFixes, null, 2)}\n`,
   );
   yield* fs.writeFile(
     path.join(options.outputRoot, "latest-summary.json"),
-    `${JSON.stringify(summary, null, 2)}\n`,
+    `${JSON.stringify(reports.summary, null, 2)}\n`,
   );
   yield* fs.writeFile(
     path.join(options.outputRoot, "latest-summary.md"),
-    summaryMarkdown(summary),
+    summaryMarkdown(reports.summary),
   );
+  yield* fs.writeFile(
+    path.join(options.outputRoot, "latest-code-fixes.json"),
+    `${JSON.stringify(reports.codeFixes, null, 2)}\n`,
+  );
+
+  if (options.showEnvironment) {
+    yield* fs.writeFile(
+      path.join(outputDir, "environment.json"),
+      `${JSON.stringify(reports.environment, null, 2)}\n`,
+    );
+    yield* fs.writeFile(
+      path.join(options.outputRoot, "latest-environment.json"),
+      `${JSON.stringify(reports.environment, null, 2)}\n`,
+    );
+  }
+
   yield* terminal.log(
     `Lighthouse summary: ${path.relative(options.root, outputDir)}/summary.md`,
   );
 
-  return summary;
+  return reports.summary;
 });
 
 export const runCliEffect = (argv = process.argv.slice(2)) =>
@@ -921,6 +959,18 @@ export const summarizeLhr = ({ durationMs, lhr, outputFile, route, url }) => {
   };
 };
 
+export const buildRunReports = (input) => {
+  const summary = buildRunSummary(input);
+  const codeFixes = buildCodeFixesReport(summary);
+  const environment = buildEnvironmentReport(summary);
+
+  return {
+    summary,
+    codeFixes,
+    environment,
+  };
+};
+
 export const buildRunSummary = ({
   baseUrl,
   finishedAt,
@@ -932,23 +982,30 @@ export const buildRunSummary = ({
   results,
   routeTreeFile,
   runId,
+  showEnvironment = false,
   skippedRoutes,
   startedAt,
   tool,
 }) => {
   const routes = results.filter((result) => result.status === "ok");
   const errors = results.filter((result) => result.status === "error");
-  const priorities = groupPriorities(routes.flatMap((route) => route.issues));
-  const worstPerfRoute = routes
-    .filter((route) => typeof route.scores.perf === "number")
-    .sort((left, right) => left.scores.perf - right.scores.perf)
-    .at(0);
+  const findings = groupFindings(routes.flatMap((route) => route.issues));
+  const codeFixes = findings.filter((finding) => actionableLayers.has(finding.layer));
+  const environmentFindings = findings.filter((finding) => finding.layer === "environment");
+  const routeSummary = buildRouteSummary({ errors, routes });
+  const reportFiles = buildReportPaths({
+    outputDir,
+    outputRoot,
+    raw,
+    showEnvironment,
+  });
 
-  return {
+  const summary = {
     tool,
     runId,
     baseUrl,
     routeTreeFile,
+    runContext: detectRunContext(baseUrl),
     startedAt,
     finishedAt,
     outputRoot,
@@ -961,25 +1018,52 @@ export const buildRunSummary = ({
       okCount: routes.length,
       errorCount: errors.length,
       skippedCount: skippedRoutes.length,
-      worstPerf: worstPerfRoute?.path,
-      priorityCount: priorities.length,
+      codeFixCount: codeFixes.length,
+      environmentCount: environmentFindings.length,
     },
-    priorities,
-    routes: routes.map((route) => omitUndefined({
-      path: route.path,
-      rawPath: route.rawPath,
-      sourceFile: route.sourceFile,
-      requestedUrl: route.requestedUrl,
-      finalUrl: route.finalUrl,
-      scores: route.scores,
-      metrics: route.metrics,
-      durationMs: route.durationMs,
-      rawOutputFile: route.rawOutputFile,
-    })),
-    errors,
+    routeSummary,
+    costMap: buildCostMap(codeFixes),
+    reports: reportFiles,
+    environment: {
+      hiddenByDefault: true,
+      flag: environmentFlag,
+      count: environmentFindings.length,
+      shown: showEnvironment,
+    },
     skippedRoutes,
   };
+
+  summaryReportDetails.set(summary, {
+    codeFixes: codeFixes.map(renderFinding),
+    environmentFindings: environmentFindings.map(renderFinding),
+  });
+
+  return summary;
 };
+
+export const buildCodeFixesReport = (summary) => ({
+  runId: summary.runId,
+  baseUrl: summary.baseUrl,
+  generatedAt: summary.finishedAt,
+  count: reportDetails(summary).codeFixes.length,
+  fixes: reportDetails(summary).codeFixes,
+});
+
+export const buildEnvironmentReport = (summary) => ({
+  runId: summary.runId,
+  baseUrl: summary.baseUrl,
+  generatedAt: summary.finishedAt,
+  hiddenByDefault: true,
+  flag: environmentFlag,
+  count: reportDetails(summary).environmentFindings.length,
+  findings: reportDetails(summary).environmentFindings,
+});
+
+const reportDetails = (summary) =>
+  summaryReportDetails.get(summary) ?? {
+    codeFixes: [],
+    environmentFindings: [],
+  };
 
 export const summaryMarkdown = (summary) => {
   const lines = [
@@ -988,56 +1072,83 @@ export const summaryMarkdown = (summary) => {
     `Base URL: ${summary.baseUrl}`,
     `Pages: ${summary.summary.okCount}/${summary.summary.plannedPages} ok, ${summary.summary.errorCount} errors, ${summary.summary.skippedCount} skipped`,
     `Raw Lighthouse JSON: ${summary.raw}`,
+    `Run context: ${summary.runContext.modeHint} (${summary.runContext.detectedFrom})`,
   ];
 
-  if (summary.summary.worstPerf !== undefined) {
-    lines.push(`Worst performance route: ${summary.summary.worstPerf}`);
+  if (summary.routeSummary.worstPerf !== undefined) {
+    lines.push(
+      `Worst performance route: ${summary.routeSummary.worstPerf.path} (${summary.routeSummary.worstPerf.perf})`,
+    );
   }
 
-  lines.push("", "## Priorities");
+  if (summary.environment.count > 0) {
+    lines.push(
+      `Environment findings hidden by default: ${summary.environment.count} (${summary.environment.flag})`,
+    );
+  }
 
-  if (summary.priorities.length === 0) {
+  lines.push("", "## Cost Map");
+
+  if (summary.costMap.length === 0) {
     lines.push("", "No budget-relevant or failing audits found.");
   } else {
-    for (const priority of summary.priorities.slice(0, 20)) {
+    for (const item of summary.costMap.slice(0, 20)) {
       lines.push(
         "",
-        `### ${priority.severity.toUpperCase()} ${priority.id}`,
+        `### ${item.layer.toUpperCase()} ${item.id}`,
         "",
-        priority.title,
-        "",
-        `Classification: ${priority.classification}`,
-        `Fingerprint: ${priority.fingerprint}`,
-        `Pages: ${priority.pages.join(", ")}`,
+        `Impact score: ${item.estimatedImpact.score}`,
+        `Pages: ${item.pages.join(", ")}`,
+        `Fix: ${item.fix}`,
       );
-
-      if (priority.evidence.length > 0) {
-        lines.push("Evidence:");
-        for (const item of priority.evidence) {
-          lines.push(`- ${item}`);
-        }
-      }
-
-      lines.push(`Fix: ${priority.fix}`);
     }
   }
 
   lines.push("", "## Routes", "", "| Route | Perf | A11y | BP | SEO | LCP | TBT | KB |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
 
-  for (const route of summary.routes) {
+  for (const route of summary.routeSummary.routesCompact) {
     lines.push(
       `| ${route.path} | ${displayValue(route.scores.perf)} | ${displayValue(route.scores.a11y)} | ${displayValue(route.scores.bp)} | ${displayValue(route.scores.seo)} | ${displayValue(route.metrics.lcpMs)} | ${displayValue(route.metrics.tbtMs)} | ${displayValue(route.metrics.transferKB)} |`,
     );
   }
 
-  if (summary.errors.length > 0) {
+  if (summary.routeSummary.erroredRoutes.length > 0) {
     lines.push("", "## Errors");
-    for (const error of summary.errors) {
+    for (const error of summary.routeSummary.erroredRoutes) {
       lines.push(`- ${error.path}: ${error.errorFile ?? "Lighthouse failed"}`);
     }
   }
 
   return `${lines.join("\n")}\n`;
+};
+
+export const detectRunContext = (baseUrl) => {
+  const url = new URL(baseUrl);
+  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+    return runContext("local", "localhost", host);
+  }
+
+  const ipv4 = parseIpv4(host);
+
+  if (ipv4 !== undefined) {
+    const [first, second] = ipv4;
+
+    if (first === 100 && second >= 64 && second <= 127) {
+      return runContext("tailnet", "tailscale-ip", host);
+    }
+
+    if (
+      first === 10 ||
+      (first === 172 && second >= 16 && second <= 31) ||
+      (first === 192 && second === 168)
+    ) {
+      return runContext("local-network", "private-ip", host);
+    }
+  }
+
+  return runContext("remote-or-preview", "public-host", host);
 };
 
 const applyOnlyFilter = (plan, only) => {
@@ -1111,11 +1222,90 @@ const addSearchParamVariant = (variants, rawValue) => {
 const appendSearchParams = (routePath, query) =>
   query.length === 0 ? routePath : `${routePath}?${query}`;
 
+const buildCostMap = (findings) =>
+  findings
+    .map((finding) => ({
+      id: finding.id,
+      layer: finding.layer,
+      estimatedImpact: finding.estimatedImpact,
+      fix: finding.fix,
+      pages: finding.pages,
+    }))
+    .sort(compareImpactItems);
+
+const buildReportPaths = ({ outputDir, outputRoot, raw, showEnvironment }) =>
+  omitUndefined({
+    summaryJson: path.join(outputDir, "summary.json"),
+    summaryMarkdown: path.join(outputDir, "summary.md"),
+    codeFixesJson: path.join(outputDir, "code-fixes.json"),
+    latestSummaryJson: path.join(outputRoot, "latest-summary.json"),
+    latestSummaryMarkdown: path.join(outputRoot, "latest-summary.md"),
+    latestCodeFixesJson: path.join(outputRoot, "latest-code-fixes.json"),
+    environmentJson: showEnvironment
+      ? path.join(outputDir, "environment.json")
+      : undefined,
+    latestEnvironmentJson: showEnvironment
+      ? path.join(outputRoot, "latest-environment.json")
+      : undefined,
+    rawDirectory: raw ? path.join(outputDir, "raw") : undefined,
+  });
+
+const buildRouteSummary = ({ errors, routes }) => {
+  const worstPerf = routes
+    .filter((route) => typeof route.scores.perf === "number")
+    .sort(
+      (left, right) =>
+        left.scores.perf - right.scores.perf || left.path.localeCompare(right.path),
+    )
+    .at(0);
+  const worstTransfer = routes
+    .filter((route) => typeof route.metrics.transferKB === "number")
+    .sort(
+      (left, right) =>
+        right.metrics.transferKB - left.metrics.transferKB ||
+        left.path.localeCompare(right.path),
+    )
+    .at(0);
+
+  return omitUndefined({
+    pages: routes.length,
+    worstPerf:
+      worstPerf === undefined
+        ? undefined
+        : { path: worstPerf.path, perf: worstPerf.scores.perf },
+    worstTransfer:
+      worstTransfer === undefined
+        ? undefined
+        : {
+            path: worstTransfer.path,
+            transferKB: worstTransfer.metrics.transferKB,
+          },
+    failingSEO: routes
+      .filter((route) => typeof route.scores.seo === "number" && route.scores.seo < 100)
+      .map((route) => route.path),
+    erroredRoutes: errors.map((error) =>
+      omitUndefined({
+        path: error.path,
+        errorFile: error.errorFile,
+      }),
+    ),
+    routesCompact: routes.map((route) => ({
+      path: route.path,
+      scores: route.scores,
+      metrics: omitUndefined({
+        lcpMs: route.metrics.lcpMs,
+        tbtMs: route.metrics.tbtMs,
+        transferKB: route.metrics.transferKB,
+      }),
+    })),
+  });
+};
+
 const budgetIssue = ({
   actual,
-  classification = "actionable",
   fix,
   id,
+  layer = "code",
   limit,
   route,
   severity,
@@ -1128,9 +1318,11 @@ const budgetIssue = ({
     ? undefined
     : {
         id,
+        layer,
         title,
         severity,
-        classification,
+        confidence: unit === "ms" || unit === "KB" ? "high" : "medium",
+        evidenceStatus: "captured",
         fingerprint: `${id}:${route.path}`,
         pages: [route.path],
         evidence: [
@@ -1138,6 +1330,8 @@ const budgetIssue = ({
             ? `${metricLabel(actual, unit)} over ${metricLabel(limit, unit)}`
             : `${metricLabel(actual, unit)} below ${metricLabel(limit, unit)}`,
         ],
+        savingsKB: unit === "KB" ? Math.max(0, Math.round(actual - limit)) : 0,
+        savingsMs: unit === "ms" ? Math.max(0, Math.round(actual - limit)) : 0,
         fix,
       };
 
@@ -1244,9 +1438,11 @@ const displayValue = (value) => value ?? "-";
 const evidenceFromAudit = (audit) => {
   const items = Array.isArray(audit.details?.items) ? audit.details.items : [];
   const evidence = [];
+  let hasConcreteEvidence = false;
 
   for (const item of items) {
     const rendered = evidenceString(item);
+    hasConcreteEvidence = hasConcreteEvidence || concreteEvidenceInItem(item);
 
     if (rendered !== undefined && !evidence.includes(rendered)) {
       evidence.push(rendered);
@@ -1261,7 +1457,10 @@ const evidenceFromAudit = (audit) => {
     evidence.push(truncateText(String(audit.displayValue)));
   }
 
-  return evidence;
+  return {
+    evidence,
+    hasConcreteEvidence,
+  };
 };
 
 const evidenceKey = (audit) => {
@@ -1277,11 +1476,17 @@ const evidenceKey = (audit) => {
 const evidenceString = (item) => {
   const asset = item.url ?? item.request?.url ?? item.source?.url;
   const node = item.node?.selector ?? item.node?.snippet;
+  const sourceLocation = item.sourceLocation?.url;
+  const message = item.message ?? item.description;
+  const statusCode = item.statusCode ?? item.request?.statusCode;
   const wastedBytes = bytesToKB(item.wastedBytes ?? item.totalBytes ?? item.transferSize);
   const wastedMs = item.wastedMs;
   const parts = [
     asset,
+    sourceLocation,
     node,
+    message,
+    statusCode === undefined ? undefined : `status ${statusCode}`,
     wastedBytes === undefined ? undefined : `${Math.round(wastedBytes)}KB`,
     typeof wastedMs === "number" ? `${Math.round(wastedMs)}ms` : undefined,
   ].filter(Boolean);
@@ -1289,7 +1494,21 @@ const evidenceString = (item) => {
   return parts.length === 0 ? undefined : truncateText(parts.join(" "));
 };
 
-const groupPriorities = (issues) => {
+const concreteEvidenceInItem = (item) =>
+  item.url !== undefined ||
+  item.request?.url !== undefined ||
+  item.source?.url !== undefined ||
+  item.sourceLocation?.url !== undefined ||
+  item.node?.selector !== undefined ||
+  item.node?.snippet !== undefined ||
+  item.message !== undefined ||
+  item.description !== undefined ||
+  typeof item.wastedBytes === "number" ||
+  typeof item.totalBytes === "number" ||
+  typeof item.transferSize === "number" ||
+  typeof item.wastedMs === "number";
+
+const groupFindings = (issues) => {
   const grouped = new Map();
 
   for (const issue of issues) {
@@ -1298,28 +1517,39 @@ const groupPriorities = (issues) => {
     if (existing === undefined) {
       grouped.set(issue.fingerprint, {
         id: issue.id,
+        layer: issue.layer,
         title: issue.title,
         severity: issue.severity,
-        classification: issue.classification,
+        confidence: issue.confidence,
+        evidenceStatus: issue.evidenceStatus,
         fingerprint: issue.fingerprint,
         pages: [...issue.pages],
         evidence: [...issue.evidence],
+        savingsKB: issue.savingsKB ?? 0,
+        savingsMs: issue.savingsMs ?? 0,
         fix: issue.fix,
       });
       continue;
     }
 
     existing.severity = higherSeverity(existing.severity, issue.severity);
+    existing.confidence = higherConfidence(existing.confidence, issue.confidence);
+    existing.evidenceStatus = higherEvidenceStatus(
+      existing.evidenceStatus,
+      issue.evidenceStatus,
+    );
     existing.pages = [...new Set([...existing.pages, ...issue.pages])];
     existing.evidence = [...new Set([...existing.evidence, ...issue.evidence])].slice(0, 3);
+    existing.savingsKB = Math.max(existing.savingsKB, issue.savingsKB ?? 0);
+    existing.savingsMs = Math.max(existing.savingsMs, issue.savingsMs ?? 0);
   }
 
-  return [...grouped.values()].sort(
-    (left, right) =>
-      severityRank(right.severity) - severityRank(left.severity) ||
-      right.pages.length - left.pages.length ||
-      left.id.localeCompare(right.id),
-  );
+  return [...grouped.values()]
+    .map((finding) => ({
+      ...finding,
+      estimatedImpact: estimateImpact(finding),
+    }))
+    .sort(compareFindings);
 };
 
 const formatError = (error) => {
@@ -1358,6 +1588,53 @@ const hasOption = (args, _knownNames, name) =>
 
 const higherSeverity = (left, right) =>
   severityRank(left) >= severityRank(right) ? left : right;
+
+const higherConfidence = (left, right) =>
+  confidenceRank[left] >= confidenceRank[right] ? left : right;
+
+const higherEvidenceStatus = (left, right) =>
+  evidenceStatusRank[left] >= evidenceStatusRank[right] ? left : right;
+
+const compareFindings = (left, right) =>
+  right.estimatedImpact.score - left.estimatedImpact.score ||
+  left.id.localeCompare(right.id) ||
+  left.fingerprint.localeCompare(right.fingerprint);
+
+const compareImpactItems = (left, right) =>
+  right.estimatedImpact.score - left.estimatedImpact.score ||
+  left.id.localeCompare(right.id) ||
+  left.pages.join(",").localeCompare(right.pages.join(","));
+
+const estimateImpact = (finding) => {
+  const affectedPages = finding.pages.length;
+  const savingsKB = finding.savingsKB ?? 0;
+  const savingsMs = finding.savingsMs ?? 0;
+  const severityWeight = finding.layer === "runtime" ? 40 : severityWeightFor(finding.severity);
+
+  // Score formula: savingsKB + (savingsMs / 10) + (affectedPages * 5) + severityWeight.
+  return {
+    score: Math.round(savingsKB + savingsMs / 10 + affectedPages * 5 + severityWeight),
+    savingsKB,
+    savingsMs,
+    affectedPages,
+  };
+};
+
+const renderFinding = (finding) => ({
+  id: finding.id,
+  layer: finding.layer,
+  severity: finding.severity,
+  confidence: finding.confidence,
+  evidenceStatus: finding.evidenceStatus,
+  fingerprint: finding.fingerprint,
+  pages: finding.pages,
+  evidence: finding.evidence,
+  estimatedImpact: finding.estimatedImpact,
+  fix: finding.fix,
+});
+
+const severityWeightFor = (severity) =>
+  severity === "high" ? 30 : severity === "medium" ? 15 : severity === "low" ? 5 : 0;
 
 const integerMetric = (value) =>
   typeof value === "number" && Number.isFinite(value) ? Math.round(value) : undefined;
@@ -1462,6 +1739,20 @@ const parseSearchParamVariant = (rawValue) => {
   };
 };
 
+const parseIpv4 = (host) => {
+  const parts = host.split(".");
+
+  if (parts.length !== 4) {
+    return undefined;
+  }
+
+  const octets = parts.map((part) => Number(part));
+
+  return octets.every((part) => Number.isInteger(part) && part >= 0 && part <= 255)
+    ? octets
+    : undefined;
+};
+
 const normalizeBaseUrl = (value) => {
   try {
     return new URL(value).toString().replace(/\/$/, "");
@@ -1472,6 +1763,16 @@ const normalizeBaseUrl = (value) => {
     });
   }
 };
+
+const runContext = (modeHint, detectedFrom, host) => ({
+  modeHint,
+  detectedFrom,
+  host,
+  note:
+    modeHint === "remote-or-preview"
+      ? "Lighthouse results depend on deployment and runtime configuration."
+      : "For production-like performance numbers, run against a production build preview.",
+});
 
 const normalizeRoutePath = (routePath) => {
   const withSlash = routePath.startsWith("/") ? routePath : `/${routePath}`;
@@ -1582,6 +1883,7 @@ const routeIssues = (lhr, route) => {
 const routeIssueFromAudit = (route, auditId, audit) => {
   const savingsKB = integerMetric(bytesToKB(audit.details?.overallSavingsBytes ?? audit.overallSavingsBytes));
   const savingsMs = integerMetric(audit.details?.overallSavingsMs ?? audit.overallSavingsMs);
+  const evidenceDetails = evidenceFromAudit(audit);
   const hasSavings =
     (savingsKB !== undefined && savingsKB > 100) ||
     (savingsMs !== undefined && savingsMs > 100);
@@ -1595,7 +1897,7 @@ const routeIssueFromAudit = (route, auditId, audit) => {
   }
 
   const key = evidenceKey(audit);
-  const evidence = evidenceFromAudit(audit);
+  const evidence = [...evidenceDetails.evidence];
 
   if (savingsKB !== undefined && savingsKB > 100) {
     evidence.unshift(`Potential savings ${savingsKB}KB`);
@@ -1607,13 +1909,27 @@ const routeIssueFromAudit = (route, auditId, audit) => {
 
   return {
     id: auditId,
+    layer: auditLayer(auditId),
     title: audit.title ?? auditId,
     severity: auditSeverity({ audit, savingsKB, savingsMs }),
-    classification: auditClassification(auditId),
+    confidence: auditConfidence({
+      audit,
+      auditId,
+      evidenceDetails,
+      hasSavings,
+    }),
+    evidenceStatus:
+      evidence.length === 0
+        ? "missing"
+        : evidenceDetails.hasConcreteEvidence || hasSavings
+          ? "captured"
+          : "partial",
     fingerprint: `${auditId}:${key === undefined ? "global" : stableEvidenceKey(key)}`,
     pages: [route.path],
     evidence: [...new Set(evidence)].slice(0, 3),
-    fix: suggestedFix(auditId),
+    savingsKB: savingsKB ?? 0,
+    savingsMs: savingsMs ?? 0,
+    fix: suggestedFix(auditId, audit),
   };
 };
 
@@ -1661,10 +1977,76 @@ const searchVariantMatchesRoute = (variant, route) =>
   variant.route === route.path ||
   variant.route === normalizeRoutePath(route.name);
 
-const auditClassification = (auditId) =>
-  auditId === "errors-in-console" || auditId === "network-requests"
-    ? "needs-human-review"
-    : "actionable";
+const auditLayer = (auditId) => {
+  if (
+    auditId === "errors-in-console" ||
+    auditId === "network-requests" ||
+    auditId.includes("console") ||
+    auditId.includes("failed")
+  ) {
+    return "runtime";
+  }
+
+  if (
+    [
+      "is-on-https",
+      "redirects",
+      "uses-http2",
+      "uses-long-cache-ttl",
+      "uses-text-compression",
+      "server-response-time",
+    ].includes(auditId) ||
+    auditId.includes("cache") ||
+    auditId.includes("compression") ||
+    auditId.includes("http2") ||
+    auditId.includes("https") ||
+    auditId.includes("redirect")
+  ) {
+    return "environment";
+  }
+
+  if (
+    [
+      "document-title",
+      "meta-description",
+      "is-crawlable",
+      "image-alt",
+      "link-name",
+      "heading-order",
+      "http-status-code",
+      "canonical",
+      "robots-txt",
+      "hreflang",
+    ].includes(auditId) ||
+    auditId.includes("crawl") ||
+    auditId.includes("heading") ||
+    auditId.includes("meta") ||
+    auditId.includes("title") ||
+    auditId.includes("alt") ||
+    auditId.includes("link-text")
+  ) {
+    return "content";
+  }
+
+  return "code";
+};
+
+const auditConfidence = ({ audit, auditId, evidenceDetails, hasSavings }) => {
+  if (hasSavings || evidenceDetails.hasConcreteEvidence) {
+    return "high";
+  }
+
+  if (isHeuristicAudit(auditId, audit)) {
+    return "low";
+  }
+
+  return "medium";
+};
+
+const isHeuristicAudit = (auditId, audit) =>
+  auditId.includes("insight") ||
+  audit.details?.type === "debugdata" ||
+  audit.scoreDisplayMode === "informative";
 
 const auditSeverity = ({ audit, savingsKB, savingsMs }) => {
   if ((savingsKB ?? 0) > 500 || (savingsMs ?? 0) > 1000) {
@@ -1714,7 +2096,39 @@ const stripManagedLighthouseOutputArgs = (args) => {
   return filtered;
 };
 
-const suggestedFix = (auditId) => {
+const suggestedFix = (auditId, audit = {}) => {
+  const fixes = {
+    "button-name": "Add accessible names to icon-only or unlabeled buttons.",
+    "color-contrast": "Adjust foreground and background colors until text meets contrast requirements.",
+    "document-title": "Set a short, route-specific document title.",
+    "errors-in-console": "Fix the reported client runtime error or failed browser API call.",
+    "heading-order": "Adjust headings so levels descend in a logical document outline.",
+    "image-alt": "Add meaningful alt text, or empty alt text for decorative images.",
+    "is-crawlable": "Remove crawl-blocking directives from pages that should be indexed.",
+    "is-on-https": "Serve the audited origin over HTTPS in the target environment.",
+    "link-name": "Add descriptive text or accessible labels to links.",
+    "meta-description": "Add a route-specific meta description.",
+    "modern-image-formats": "Serve large raster images as WebP or AVIF.",
+    "network-requests": "Fix failed local resources or client requests surfaced by Lighthouse.",
+    redirects: "Remove avoidable redirects from the audited URL path.",
+    "render-blocking-resources": "Inline critical CSS or defer non-critical blocking resources.",
+    "server-response-time": "Reduce server response time for the audited route.",
+    "total-byte-weight": "Reduce transferred bytes with smaller assets, compression, lazy loading, or code splitting.",
+    "unminified-css": "Minify CSS in the production bundle.",
+    "unminified-javascript": "Minify JavaScript in the production bundle.",
+    "unused-css-rules": "Remove unused CSS or load it only on routes that need it.",
+    "unused-javascript": "Remove unused JavaScript or load it only on routes that need it.",
+    "uses-http2": "Serve the audited origin with HTTP/2 or newer in the target environment.",
+    "uses-long-cache-ttl": "Set long cache TTLs for fingerprinted static assets.",
+    "uses-optimized-images": "Convert oversized images to WebP/AVIF and serve responsive dimensions.",
+    "uses-responsive-images": "Serve responsive image sizes that match the rendered slot.",
+    "uses-text-compression": "Enable text compression for HTML, CSS, JavaScript, and JSON responses.",
+  };
+
+  if (fixes[auditId] !== undefined) {
+    return fixes[auditId];
+  }
+
   if (auditId.includes("image")) {
     return "Optimize image format, dimensions, compression, and loading priority.";
   }
@@ -1731,7 +2145,8 @@ const suggestedFix = (auditId) => {
     return "Remove unused code or load it only on routes that need it.";
   }
 
-  return "Review this Lighthouse audit and apply the smallest route-specific fix.";
+  const title = typeof audit.title === "string" ? audit.title : auditId;
+  return `Review the "${truncateText(title, 80)}" audit and apply the smallest route-specific fix.`;
 };
 
 const splitList = (value) =>
