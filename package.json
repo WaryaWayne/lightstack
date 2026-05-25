@@ -1,26 +1,40 @@
 {
-  "name": "light-stack",
-  "version": "1.0.0",
-  "description": "Run Lighthouse across a TanStack Router route tree",
+  "name": "lightstack",
+  "version": "0.0.1",
+  "description": "Run Lighthouse on every page in a TanStack Start / Router project.",
   "type": "module",
-  "main": "./src/index.mjs",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WaryaWayne/lightstack.git"
+  },
+  "bugs": {
+    "url": "https://github.com/WaryaWayne/lightstack/issues"
+  },
+  "homepage": "https://github.com/WaryaWayne/lightstack",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.mjs"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
   "bin": {
-    "light-stack": "./bin/light-stack.mjs"
+    "lightstack": "./dist/cli.js"
   },
   "files": [
-    "bin",
-    "scripts/lighthouse.mjs",
-    "src",
-    "README.md"
+    "dist",
+    "README.md",
+    "LICENSE.md"
   ],
   "scripts": {
-    "lighthouse": "node scripts/lighthouse.mjs",
+    "build": "tsc -p tsconfig.json",
+    "lighthouse": "node dist/cli.js",
     "prepare": "effect-language-service patch",
+    "prepack": "pnpm build",
+    "publish:npm": "npm publish --access public --ignore-scripts",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/test.mjs"
+    "test": "vitest run --config vitest.config.ts"
   },
   "keywords": [
     "lighthouse",
@@ -29,17 +43,22 @@
     "tanstack-start",
     "effect"
   ],
-  "author": "",
-  "license": "ISC",
+  "author": "Warya Wayne",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
   "packageManager": "pnpm@10.33.0",
   "dependencies": {
     "@effect/platform-node": "4.0.0-beta.70",
     "effect": "4.0.0-beta.70",
-    "lighthouse": "^13.3.0",
-    "typescript": "^6.0.3"
+    "lighthouse": "^13.3.0"
   },
   "devDependencies": {
     "@effect/language-service": "^0.86.1",
-    "@effect/vitest": "4.0.0-beta.70"
+    "@effect/vitest": "4.0.0-beta.70",
+    "@types/node": "^25.9.1",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.7"
   }
 }
