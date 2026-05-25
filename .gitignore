@@ -1,6 +1,8 @@
 node_modules/
 dist/
 coverage/
-agent-artifacts/
+.lightstack/
 references/
 .DS_Store
+throwaways/
+reports/
